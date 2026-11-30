@@ -24,8 +24,29 @@ if [[ -e "$APP_DIR" ]]; then
 fi
 
 msg_info "Resolving Latest Stable Release"
-RELEASE_JSON=$(curl -fsSL --retry 3 --connect-timeout 15 https://api.github.com/repos/maziggy/bambuddy/releases/latest)
-RELEASE_TAG=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | strings | select(length > 0)' <<<"$RELEASE_JSON")
+# The public REST API can return 403 when a shared IP exhausts its quota.
+# GitHub's canonical latest-release URL redirects to the stable release tag.
+RELEASE_PREFIX="https://github.com/maziggy/bambuddy/releases/tag/"
+RELEASE_URL=$(curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 \
+  -o /dev/null -w '%{url_effective}' \
+  https://github.com/maziggy/bambuddy/releases/latest) || RELEASE_URL=""
+RELEASE_TAG=""
+if [[ "$RELEASE_URL" == "$RELEASE_PREFIX"* ]]; then
+  RELEASE_TAG="${RELEASE_URL#"$RELEASE_PREFIX"}"
+fi
+# Fall back to the REST endpoint only if the web redirect could not be resolved.
+if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+(\.[0-9]+){2,}$ ]]; then
+  if RELEASE_JSON=$(curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 \
+      https://api.github.com/repos/maziggy/bambuddy/releases/latest); then
+    RELEASE_TAG=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | strings | select(length > 0)' <<<"$RELEASE_JSON") || RELEASE_TAG=""
+  else
+    RELEASE_TAG=""
+  fi
+fi
+if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+(\.[0-9]+){2,}$ ]]; then
+  msg_error "Could not resolve the latest stable Bambuddy release. Check access to github.com and api.github.com."
+  exit 1
+fi
 git check-ref-format "refs/tags/$RELEASE_TAG"
 msg_ok "Selected $RELEASE_TAG"
 
