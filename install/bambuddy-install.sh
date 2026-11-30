@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Based on community-scripts/ProxmoxVE (MIT), Author: Adrian-RDA.
+# Copyright (c) 2021-2026 tteck | community-scripts ORG
+# Source: https://github.com/maziggy/bambuddy
+
+source /dev/stdin <<<"$FUNCTIONS_FILE_PATH"
+color
+verb_ip6
+catch_errors
+setting_up_container
+network_check
+update_os
+
+msg_info "Installing Dependencies"
+$STD apt install -y git jq curl ca-certificates ffmpeg libglib2.0-0 python3 python3-venv
+NODE_VERSION="22" setup_nodejs
+msg_ok "Installed Dependencies"
+
+APP_DIR=/opt/bambuddy
+APP_USER=bambuddy
+if [[ -e "$APP_DIR" ]]; then
+  msg_error "Installation directory already exists; refusing to overwrite it."
+  exit 1
+fi
+
+msg_info "Resolving Latest Stable Release"
+RELEASE_JSON=$(curl -fsSL --retry 3 --connect-timeout 15 https://api.github.com/repos/maziggy/bambuddy/releases/latest)
+RELEASE_TAG=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | strings | select(length > 0)' <<<"$RELEASE_JSON")
+git check-ref-format "refs/tags/$RELEASE_TAG"
+msg_ok "Selected $RELEASE_TAG"
+
+msg_info "Creating Service Account and Git Checkout"
+$STD useradd --system --user-group --create-home --home-dir /var/lib/bambuddy --shell /usr/sbin/nologin "$APP_USER"
+install -d -o "$APP_USER" -g "$APP_USER" "$APP_DIR"
+$STD runuser -u "$APP_USER" -- git clone --depth 1 --branch "$RELEASE_TAG" https://github.com/maziggy/bambuddy.git "$APP_DIR"
+HEAD_SHA=$(runuser -u "$APP_USER" -- git -C "$APP_DIR" rev-parse HEAD)
+TAG_SHA=$(runuser -u "$APP_USER" -- git -C "$APP_DIR" rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+if [[ "$HEAD_SHA" != "$TAG_SHA" ]]; then
+  msg_error "Checkout does not match release tag."
+  exit 1
+fi
+msg_ok "Checked out $RELEASE_TAG ($HEAD_SHA)"
+
+msg_info "Setting up Python Environment"
+cd "$APP_DIR"
+$STD runuser -u "$APP_USER" -- python3 -m venv venv
+$STD runuser -u "$APP_USER" -- "$APP_DIR/venv/bin/python" -m pip --version
+REQUIREMENTS=requirements.lock
+[[ -f "$REQUIREMENTS" ]] || REQUIREMENTS=requirements.txt
+$STD runuser -u "$APP_USER" -- "$APP_DIR/venv/bin/python" -m pip install -r "$REQUIREMENTS"
+msg_ok "Set up Python Environment"
+
+msg_info "Building Frontend"
+cd "$APP_DIR/frontend"
+$STD runuser -u "$APP_USER" -- npm ci
+$STD runuser -u "$APP_USER" -- npm run build
+cd "$APP_DIR"
+msg_ok "Built Frontend"
+
+msg_info "Configuring Bambuddy"
+install -d -o "$APP_USER" -g "$APP_USER" "$APP_DIR/data" "$APP_DIR/logs"
+cat > "$APP_DIR/.env" <<'ENV'
+DEBUG=false
+LOG_LEVEL=INFO
+LOG_TO_FILE=true
+ENV
+chown "$APP_USER:$APP_USER" "$APP_DIR/.env"
+chmod 600 "$APP_DIR/.env"
+msg_ok "Configured Bambuddy"
+
+msg_info "Creating Service"
+cat > /etc/systemd/system/bambuddy.service <<'UNIT'
+[Unit]
+Description=Bambuddy - Bambu Lab Print Management
+Documentation=https://github.com/maziggy/bambuddy
+After=network.target
+
+[Service]
+Type=simple
+User=bambuddy
+Group=bambuddy
+WorkingDirectory=/opt/bambuddy
+EnvironmentFile=/opt/bambuddy/.env
+Environment=DATA_DIR=/opt/bambuddy/data
+Environment=LOG_DIR=/opt/bambuddy/logs
+Environment=HOME=/var/lib/bambuddy
+ExecStart=/opt/bambuddy/venv/bin/uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --loop asyncio --timeout-graceful-shutdown 5
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/bambuddy /var/lib/bambuddy
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable -q --now bambuddy
+systemctl is-active --quiet bambuddy
+msg_ok "Created Service"
+
+motd_ssh
+customize
+cleanup_lxc
