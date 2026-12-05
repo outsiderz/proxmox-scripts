@@ -1,5 +1,7 @@
 # Proxmox Scripts
 
+[Документация на русском языке](README.ru.md) | English
+
 A small collection of independent LXC application installers. No fork of the full Community Scripts repository is required. The shared LXC creation engine is provided by [community-scripts/core](https://github.com/community-scripts/core). The launcher retrieves this project's own application installer.
 
 ## Bambuddy
