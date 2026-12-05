@@ -53,7 +53,19 @@ msg_ok "Selected $RELEASE_TAG"
 msg_info "Creating Service Account and Git Checkout"
 $STD useradd --system --user-group --create-home --home-dir /var/lib/bambuddy --shell /usr/sbin/nologin "$APP_USER"
 install -d -o "$APP_USER" -g "$APP_USER" "$APP_DIR"
-$STD runuser -u "$APP_USER" -- git clone --no-single-branch --branch "$RELEASE_TAG" https://github.com/maziggy/bambuddy.git "$APP_DIR"
+# Fetch only the selected release snapshot. The upstream updater fetches tags
+# explicitly; avoid downloading the complete repository history on install.
+# A partial clone also avoids historical blobs during subsequent tag fetches.
+if ! runuser -u "$APP_USER" -- git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=120 clone \
+  --depth 1 --single-branch --filter=blob:none --progress --branch "$RELEASE_TAG" \
+  https://github.com/maziggy/bambuddy.git "$APP_DIR"; then
+  msg_error "Git clone failed. Check GitHub connectivity."
+  exit 1
+fi
+# Preserve a usable branch fetch refspec even when cloning a detached tag.
+$STD runuser -u "$APP_USER" -- git -C "$APP_DIR" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+$STD runuser -u "$APP_USER" -- git -C "$APP_DIR" config http.lowSpeedLimit 1024
+$STD runuser -u "$APP_USER" -- git -C "$APP_DIR" config http.lowSpeedTime 120
 HEAD_SHA=$(runuser -u "$APP_USER" -- git -C "$APP_DIR" rev-parse HEAD)
 TAG_SHA=$(runuser -u "$APP_USER" -- git -C "$APP_DIR" rev-parse "refs/tags/$RELEASE_TAG^{commit}")
 if [[ "$HEAD_SHA" != "$TAG_SHA" ]]; then
