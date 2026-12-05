@@ -31,7 +31,7 @@ state=$(journalctl --quiet --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation
   ')
 [[ "$state" == complete ]] || exit 0
 # Validate dependencies under the application UID, never as root.
-if ! timeout 30 runuser -u bambuddy -- /opt/bambuddy/venv/bin/python -m pip check; then
+if ! timeout 30 runuser -u bambuddy -- /opt/bambuddy/venv/bin/python -m pip --no-cache-dir check; then
   echo "Bambuddy update restart skipped: pip check failed" >&2
   exit 0
 fi
@@ -161,9 +161,11 @@ msg_info "Building Frontend"
 cd "$APP_DIR/frontend"
 # Keep npm's normal TLS verification; tolerate transient registry failures.
 $STD runuser -u "$APP_USER" -- npm config set fetch-retries 5
-$STD runuser -u "$APP_USER" -- npm config set fetch-retry-mintimeout 10000
-$STD runuser -u "$APP_USER" -- npm config set fetch-retry-maxtimeout 120000
-$STD runuser -u "$APP_USER" -- npm config set fetch-timeout 600000
+$STD runuser -u "$APP_USER" -- npm config set fetch-retry-mintimeout 5000
+$STD runuser -u "$APP_USER" -- npm config set fetch-retry-maxtimeout 30000
+$STD runuser -u "$APP_USER" -- npm config set fetch-timeout 120000
+$STD runuser -u "$APP_USER" -- npm config set maxsockets 10
+$STD runuser -u "$APP_USER" -- npm config set prefer-offline true
 for attempt in 1 2 3; do
   if runuser -u "$APP_USER" -- npm ci --no-audit --no-fund; then
     break
@@ -172,6 +174,7 @@ for attempt in 1 2 3; do
     msg_error "npm ci failed after three attempts. Check npm logs."
     exit 1
   fi
+  printf '\n npm ci attempt %s/3 failed; retrying in 10 seconds (cached downloads retained).\n' "$attempt" >&2
   sleep 10
 done
 $STD runuser -u "$APP_USER" -- npm run build
