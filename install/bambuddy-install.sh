@@ -3,6 +3,80 @@
 # Copyright (c) 2021-2026 tteck | community-scripts ORG
 # Source: https://github.com/maziggy/bambuddy
 
+# Install a narrowly scoped restart watcher outside the writable application tree.
+# Also usable on existing native installations without reinstalling Bambuddy.
+enable_web_restart() (
+  set -eu
+  [[ "$(id -u)" == 0 ]]
+  [[ "$(systemctl show -p User --value bambuddy.service)" == bambuddy ]]
+  [[ -d /opt/bambuddy/.git ]]
+  install -d -m 0755 /usr/local/libexec
+  cat > /usr/local/libexec/bambuddy-web-restart <<'WATCHER'
+#!/usr/bin/env bash
+set -euo pipefail
+systemctl is-active --quiet bambuddy.service || exit 0
+invocation=$(systemctl show -p InvocationID --value bambuddy.service)
+[[ "$invocation" =~ ^[a-f0-9]{32}$ ]] || exit 0
+# Read only the current service invocation. A restart creates a new invocation,
+# so a previous success cannot cause a restart loop. No application credentials
+# or root execution of application-owned scripts are needed.
+state=$(journalctl --quiet --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
+  awk '
+    /backend[.]app[.]api[.]routes[.]updates/ {
+      if (/Using git at:/) { state="running"; failed=0 }
+      if (/pip install warning:|Frontend build warning:|Update failed|Git fetch failed|Git reset failed|timed out|keeping the pre-built frontend/) { failed=1; state="failed" }
+      if (/Update completed successfully/ && state=="running" && !failed) state="complete"
+    }
+    END { print state }
+  ')
+[[ "$state" == complete ]] || exit 0
+# Validate dependencies under the application UID, never as root.
+if ! timeout 30 runuser -u bambuddy -- /opt/bambuddy/venv/bin/python -m pip --no-cache-dir check; then
+  echo "Bambuddy update restart skipped: pip check failed" >&2
+  exit 0
+fi
+# Avoid acting on an obsolete invocation if another administrator restarted it.
+[[ "$(systemctl show -p InvocationID --value bambuddy.service)" == "$invocation" ]] || exit 0
+echo "Bambuddy web update completed; restarting service"
+systemctl try-restart bambuddy.service
+WATCHER
+  chown root:root /usr/local/libexec/bambuddy-web-restart
+  chmod 0755 /usr/local/libexec/bambuddy-web-restart
+  cat > /etc/systemd/system/bambuddy-web-restart.service <<'UNIT'
+[Unit]
+Description=Restart Bambuddy after a successful native web update
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/bambuddy-web-restart
+TimeoutStartSec=90
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UNIT
+  cat > /etc/systemd/system/bambuddy-web-restart.timer <<'UNIT'
+[Unit]
+Description=Check for completed Bambuddy web updates
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+Unit=bambuddy-web-restart.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now bambuddy-web-restart.timer
+)
+
+if [[ "${1:-}" == --enable-web-restart ]]; then
+  enable_web_restart
+  exit $?
+fi
+
 source /dev/stdin <<<"$FUNCTIONS_FILE_PATH"
 color
 verb_ip6
@@ -53,7 +127,19 @@ msg_ok "Selected $RELEASE_TAG"
 msg_info "Creating Service Account and Git Checkout"
 $STD useradd --system --user-group --create-home --home-dir /var/lib/bambuddy --shell /usr/sbin/nologin "$APP_USER"
 install -d -o "$APP_USER" -g "$APP_USER" "$APP_DIR"
-$STD runuser -u "$APP_USER" -- git clone --depth 1 --branch "$RELEASE_TAG" https://github.com/maziggy/bambuddy.git "$APP_DIR"
+# Fetch only the selected release snapshot. The upstream updater fetches tags
+# explicitly; avoid downloading the complete repository history on install.
+# A partial clone also avoids historical blobs during subsequent tag fetches.
+if ! runuser -u "$APP_USER" -- git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=120 clone \
+  --depth 1 --single-branch --filter=blob:none --progress --branch "$RELEASE_TAG" \
+  https://github.com/maziggy/bambuddy.git "$APP_DIR"; then
+  msg_error "Git clone failed. Check GitHub connectivity."
+  exit 1
+fi
+# Preserve a usable branch fetch refspec even when cloning a detached tag.
+$STD runuser -u "$APP_USER" -- git -C "$APP_DIR" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+$STD runuser -u "$APP_USER" -- git -C "$APP_DIR" config http.lowSpeedLimit 1024
+$STD runuser -u "$APP_USER" -- git -C "$APP_DIR" config http.lowSpeedTime 120
 HEAD_SHA=$(runuser -u "$APP_USER" -- git -C "$APP_DIR" rev-parse HEAD)
 TAG_SHA=$(runuser -u "$APP_USER" -- git -C "$APP_DIR" rev-parse "refs/tags/$RELEASE_TAG^{commit}")
 if [[ "$HEAD_SHA" != "$TAG_SHA" ]]; then
@@ -65,7 +151,7 @@ msg_ok "Checked out $RELEASE_TAG ($HEAD_SHA)"
 msg_info "Setting up Python Environment"
 cd "$APP_DIR"
 $STD runuser -u "$APP_USER" -- python3 -m venv venv
-$STD runuser -u "$APP_USER" -- "$APP_DIR/venv/bin/python" -m pip --version
+$STD runuser -u "$APP_USER" -- "$APP_DIR/venv/bin/python" -m pip install --upgrade pip
 REQUIREMENTS=requirements.lock
 [[ -f "$REQUIREMENTS" ]] || REQUIREMENTS=requirements.txt
 $STD runuser -u "$APP_USER" -- "$APP_DIR/venv/bin/python" -m pip install -r "$REQUIREMENTS"
@@ -73,7 +159,24 @@ msg_ok "Set up Python Environment"
 
 msg_info "Building Frontend"
 cd "$APP_DIR/frontend"
-$STD runuser -u "$APP_USER" -- npm ci
+# Keep npm's normal TLS verification; tolerate transient registry failures.
+$STD runuser -u "$APP_USER" -- npm config set fetch-retries 5
+$STD runuser -u "$APP_USER" -- npm config set fetch-retry-mintimeout 5000
+$STD runuser -u "$APP_USER" -- npm config set fetch-retry-maxtimeout 30000
+$STD runuser -u "$APP_USER" -- npm config set fetch-timeout 120000
+$STD runuser -u "$APP_USER" -- npm config set maxsockets 10
+$STD runuser -u "$APP_USER" -- npm config set prefer-offline true
+for attempt in 1 2 3; do
+  if runuser -u "$APP_USER" -- npm ci --no-audit --no-fund; then
+    break
+  fi
+  if (( attempt == 3 )); then
+    msg_error "npm ci failed after three attempts. Check npm logs."
+    exit 1
+  fi
+  printf '\n npm ci attempt %s/3 failed; retrying in 10 seconds (cached downloads retained).\n' "$attempt" >&2
+  sleep 10
+done
 $STD runuser -u "$APP_USER" -- npm run build
 cd "$APP_DIR"
 msg_ok "Built Frontend"
@@ -105,6 +208,8 @@ EnvironmentFile=/opt/bambuddy/.env
 Environment=DATA_DIR=/opt/bambuddy/data
 Environment=LOG_DIR=/opt/bambuddy/logs
 Environment=HOME=/var/lib/bambuddy
+Environment=PATH=/opt/bambuddy/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=NPM_CONFIG_CACHE=/var/lib/bambuddy/.npm
 ExecStart=/opt/bambuddy/venv/bin/uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --loop asyncio --timeout-graceful-shutdown 5
 Restart=on-failure
 RestartSec=5
@@ -121,8 +226,22 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl enable -q --now bambuddy
-systemctl is-active --quiet bambuddy
+for ((attempt=0; attempt<90; attempt++)); do
+  if systemctl is-active --quiet bambuddy && curl -fs --max-time 3 http://127.0.0.1:8000/api/v1/updates/version | jq -e 'type == "object" and (.version | type == "string")' >/dev/null; then
+    break
+  fi
+  sleep 2
+done
+if (( attempt == 90 )); then
+  journalctl -u bambuddy -n 50 --no-pager >&2
+  msg_error "Bambuddy did not become ready on port 8000."
+  exit 1
+fi
 msg_ok "Created Service"
+
+msg_info "Enabling Web Update Restart Timer"
+enable_web_restart
+msg_ok "Enabled Web Update Restart Timer"
 
 motd_ssh
 customize
