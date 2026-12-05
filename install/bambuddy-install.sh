@@ -85,7 +85,21 @@ msg_ok "Set up Python Environment"
 
 msg_info "Building Frontend"
 cd "$APP_DIR/frontend"
-$STD runuser -u "$APP_USER" -- npm ci
+# Keep npm's normal TLS verification; tolerate transient registry failures.
+$STD runuser -u "$APP_USER" -- npm config set fetch-retries 5
+$STD runuser -u "$APP_USER" -- npm config set fetch-retry-mintimeout 10000
+$STD runuser -u "$APP_USER" -- npm config set fetch-retry-maxtimeout 120000
+$STD runuser -u "$APP_USER" -- npm config set fetch-timeout 600000
+for attempt in 1 2 3; do
+  if runuser -u "$APP_USER" -- npm ci --no-audit --no-fund; then
+    break
+  fi
+  if (( attempt == 3 )); then
+    msg_error "npm ci failed after three attempts. Check npm logs."
+    exit 1
+  fi
+  sleep 10
+done
 $STD runuser -u "$APP_USER" -- npm run build
 cd "$APP_DIR"
 msg_ok "Built Frontend"
