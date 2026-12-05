@@ -3,6 +3,80 @@
 # Copyright (c) 2021-2026 tteck | community-scripts ORG
 # Source: https://github.com/maziggy/bambuddy
 
+# Install a narrowly scoped restart watcher outside the writable application tree.
+# Also usable on existing native installations without reinstalling Bambuddy.
+enable_web_restart() (
+  set -eu
+  [[ "$(id -u)" == 0 ]]
+  [[ "$(systemctl show -p User --value bambuddy.service)" == bambuddy ]]
+  [[ -d /opt/bambuddy/.git ]]
+  install -d -m 0755 /usr/local/libexec
+  cat > /usr/local/libexec/bambuddy-web-restart <<'WATCHER'
+#!/usr/bin/env bash
+set -euo pipefail
+systemctl is-active --quiet bambuddy.service || exit 0
+invocation=$(systemctl show -p InvocationID --value bambuddy.service)
+[[ "$invocation" =~ ^[a-f0-9]{32}$ ]] || exit 0
+# Read only the current service invocation. A restart creates a new invocation,
+# so a previous success cannot cause a restart loop. No application credentials
+# or root execution of application-owned scripts are needed.
+state=$(journalctl --quiet --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
+  awk '
+    /backend[.]app[.]api[.]routes[.]updates/ {
+      if (/Using git at:/) { state="running"; failed=0 }
+      if (/pip install warning:|Frontend build warning:|Update failed|Git fetch failed|Git reset failed|timed out|keeping the pre-built frontend/) { failed=1; state="failed" }
+      if (/Update completed successfully/ && state=="running" && !failed) state="complete"
+    }
+    END { print state }
+  ')
+[[ "$state" == complete ]] || exit 0
+# Validate dependencies under the application UID, never as root.
+if ! timeout 30 runuser -u bambuddy -- /opt/bambuddy/venv/bin/python -m pip check; then
+  echo "Bambuddy update restart skipped: pip check failed" >&2
+  exit 0
+fi
+# Avoid acting on an obsolete invocation if another administrator restarted it.
+[[ "$(systemctl show -p InvocationID --value bambuddy.service)" == "$invocation" ]] || exit 0
+echo "Bambuddy web update completed; restarting service"
+systemctl try-restart bambuddy.service
+WATCHER
+  chown root:root /usr/local/libexec/bambuddy-web-restart
+  chmod 0755 /usr/local/libexec/bambuddy-web-restart
+  cat > /etc/systemd/system/bambuddy-web-restart.service <<'UNIT'
+[Unit]
+Description=Restart Bambuddy after a successful native web update
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/bambuddy-web-restart
+TimeoutStartSec=90
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UNIT
+  cat > /etc/systemd/system/bambuddy-web-restart.timer <<'UNIT'
+[Unit]
+Description=Check for completed Bambuddy web updates
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+Unit=bambuddy-web-restart.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now bambuddy-web-restart.timer
+)
+
+if [[ "${1:-}" == --enable-web-restart ]]; then
+  enable_web_restart
+  exit $?
+fi
+
 source /dev/stdin <<<"$FUNCTIONS_FILE_PATH"
 color
 verb_ip6
@@ -150,7 +224,7 @@ UNIT
 systemctl daemon-reload
 systemctl enable -q --now bambuddy
 for ((attempt=0; attempt<90; attempt++)); do
-  if systemctl is-active --quiet bambuddy && curl -fsS --max-time 3 http://127.0.0.1:8000/api/v1/updates/version | jq -e 'type == "object" and (.version | type == "string")' >/dev/null; then
+  if systemctl is-active --quiet bambuddy && curl -fs --max-time 3 http://127.0.0.1:8000/api/v1/updates/version | jq -e 'type == "object" and (.version | type == "string")' >/dev/null; then
     break
   fi
   sleep 2
@@ -161,6 +235,10 @@ if (( attempt == 90 )); then
   exit 1
 fi
 msg_ok "Created Service"
+
+msg_info "Enabling Web Update Restart Timer"
+enable_web_restart
+msg_ok "Enabled Web Update Restart Timer"
 
 motd_ssh
 customize
