@@ -53,7 +53,7 @@ msg_ok "Selected $RELEASE_TAG"
 msg_info "Creating Service Account and Git Checkout"
 $STD useradd --system --user-group --create-home --home-dir /var/lib/bambuddy --shell /usr/sbin/nologin "$APP_USER"
 install -d -o "$APP_USER" -g "$APP_USER" "$APP_DIR"
-$STD runuser -u "$APP_USER" -- git clone --depth 1 --branch "$RELEASE_TAG" https://github.com/maziggy/bambuddy.git "$APP_DIR"
+$STD runuser -u "$APP_USER" -- git clone --no-single-branch --branch "$RELEASE_TAG" https://github.com/maziggy/bambuddy.git "$APP_DIR"
 HEAD_SHA=$(runuser -u "$APP_USER" -- git -C "$APP_DIR" rev-parse HEAD)
 TAG_SHA=$(runuser -u "$APP_USER" -- git -C "$APP_DIR" rev-parse "refs/tags/$RELEASE_TAG^{commit}")
 if [[ "$HEAD_SHA" != "$TAG_SHA" ]]; then
@@ -65,7 +65,7 @@ msg_ok "Checked out $RELEASE_TAG ($HEAD_SHA)"
 msg_info "Setting up Python Environment"
 cd "$APP_DIR"
 $STD runuser -u "$APP_USER" -- python3 -m venv venv
-$STD runuser -u "$APP_USER" -- "$APP_DIR/venv/bin/python" -m pip --version
+$STD runuser -u "$APP_USER" -- "$APP_DIR/venv/bin/python" -m pip install --upgrade pip
 REQUIREMENTS=requirements.lock
 [[ -f "$REQUIREMENTS" ]] || REQUIREMENTS=requirements.txt
 $STD runuser -u "$APP_USER" -- "$APP_DIR/venv/bin/python" -m pip install -r "$REQUIREMENTS"
@@ -105,6 +105,8 @@ EnvironmentFile=/opt/bambuddy/.env
 Environment=DATA_DIR=/opt/bambuddy/data
 Environment=LOG_DIR=/opt/bambuddy/logs
 Environment=HOME=/var/lib/bambuddy
+Environment=PATH=/opt/bambuddy/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=NPM_CONFIG_CACHE=/var/lib/bambuddy/.npm
 ExecStart=/opt/bambuddy/venv/bin/uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --loop asyncio --timeout-graceful-shutdown 5
 Restart=on-failure
 RestartSec=5
@@ -121,7 +123,17 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl enable -q --now bambuddy
-systemctl is-active --quiet bambuddy
+for ((attempt=0; attempt<90; attempt++)); do
+  if systemctl is-active --quiet bambuddy && curl -fsS --max-time 3 http://127.0.0.1:8000/api/updates/version | jq -e 'type == "object"' >/dev/null; then
+    break
+  fi
+  sleep 2
+done
+if (( attempt == 90 )); then
+  journalctl -u bambuddy -n 50 --no-pager >&2
+  msg_error "Bambuddy did not become ready on port 8000."
+  exit 1
+fi
 msg_ok "Created Service"
 
 motd_ssh
