@@ -124,7 +124,7 @@ UNIT
 systemctl daemon-reload
 systemctl enable -q --now bambuddy
 for ((attempt=0; attempt<90; attempt++)); do
-  if systemctl is-active --quiet bambuddy && curl -fsS --max-time 3 http://127.0.0.1:8000/api/updates/version | jq -e 'type == "object"' >/dev/null; then
+  if systemctl is-active --quiet bambuddy && curl -fsS --max-time 3 http://127.0.0.1:8000/api/v1/updates/version | jq -e 'type == "object" and (.version | type == "string")' >/dev/null; then
     break
   fi
   sleep 2
